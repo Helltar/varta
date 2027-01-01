@@ -47,7 +47,7 @@ On the server where Varta will run:
 ```bash
 mkdir varta && cd varta && curl -fsSLO \
   "https://github.com/Helltar/varta/raw/master/{compose.yaml,.env.example}" && \
-  mv .env.example .env
+  mv .env.example .env && chmod 600 .env
 ```
 
 Get the Docker socket's group id:
@@ -66,7 +66,7 @@ docker compose logs varta
 ```
 
 The boot report should arrive in Telegram. If Telegram rejects it, the complete undelivered report is
-kept in the log and retried automatically.
+kept in the log and retried, unless Telegram refuses the text itself.
 
 Already have a Compose stack? Copy the `varta` service from [compose.yaml](compose.yaml) into it. This
 also keeps Varta grouped with the rest of that stack in its own reports.

@@ -8,6 +8,14 @@ services:
     # read-only: Varta only ever reads container state, it never acts on the daemon
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+    # nothing here needs a capability or a writable image. the heartbeat file is all varta writes
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     # the gid of the host's docker group, so the container can read the socket without running as root
     # find it with: stat -c '%g' /var/run/docker.sock
     group_add:
