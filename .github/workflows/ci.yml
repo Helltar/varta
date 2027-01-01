@@ -128,8 +128,14 @@ jobs:
             --health-start-period=10s \
             --health-start-interval=1s \
             --health-retries=10 \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --read-only \
+            --tmpfs /tmp \
             varta:ci
 
+      # the 401 is part of the check: it is telegram's own answer to the invalid token, so it proves the
+      # tls handshake, which a runtime image missing a jdk module fails only here
       - name: Verify Docker health and Varta report
         run: |
           for attempt in {1..30}; do
@@ -140,7 +146,8 @@ jobs:
             logs="$(docker logs varta-ci 2>&1)"
 
             if [[ "$varta_health" == healthy && "$fixture_health" == healthy ]] && \
-                grep -Fq 'All 2 healthy' <<< "$logs"; then
+                grep -Fq 'All 2 healthy' <<< "$logs" && \
+                grep -Fq 'Telegram rejected the report: 401' <<< "$logs"; then
               exit 0
             fi
 
@@ -260,6 +267,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # a fix released for an older version must not take `latest` back, and neither must an older
+      # release whose build happens to finish last
+      - name: Check whether this is the latest release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          latest=false
+
+          if [[ "$PRERELEASE" != true ]]; then
+            newest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+            if [[ "$newest" == "$TAG" ]]; then latest=true; fi
+          fi
+
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
       - name: Compute image tags
         id: metadata
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -271,7 +296,7 @@ jobs:
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}},enable=${{ github.event.release.prerelease == false }}
-            type=raw,value=latest,enable=${{ github.event.release.prerelease == false }}
+            type=raw,value=latest,enable=${{ steps.release.outputs.latest == 'true' }}
 
       - name: Tag the multi-platform image
         working-directory: ${{ runner.temp }}/digests
