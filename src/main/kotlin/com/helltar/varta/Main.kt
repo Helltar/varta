@@ -9,6 +9,11 @@ import kotlin.system.exitProcess
 private val log = KotlinLogging.logger {}
 
 fun main() {
+    // before anything slow: until the daemon has been read, a file from the previous run must not vouch
+    // for this one
+    val heartbeat = HeartbeatFile(Path.of(Config.heartbeatFile))
+    heartbeat.clear()
+
     val socket = Path.of(Config.dockerSocket)
     val docker = Docker(socket, Config.projects, Config.ignored)
 
@@ -38,12 +43,20 @@ fun main() {
                 ", settle timeout=${Config.settleTimeout}, poll every ${Config.pollInterval}"
     }
 
-    Watcher(
-        docker = docker,
-        telegram = Telegram(Config.botToken, Config.chatId),
+    val watcher = Watcher(
+        readDocker = docker::services,
+        send = Telegram(Config.botToken, Config.chatId)::send,
         settleTimeout = Config.settleTimeout,
         pollInterval = Config.pollInterval,
-        heartbeat = HeartbeatFile(Path.of(Config.heartbeatFile)),
-        host = host
-    ).run()
+        heartbeat = heartbeat,
+        host = host,
+        projects = Config.projects
+    )
+
+    try {
+        watcher.run()
+    } catch (exception: DockerUnreadableException) {
+        log.error(exception) { "Giving up on Docker at [$socket], leaving the restart to the container's restart policy" }
+        exitProcess(1)
+    }
 }

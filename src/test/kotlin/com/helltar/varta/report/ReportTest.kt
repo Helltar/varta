@@ -118,12 +118,33 @@ class ReportTest {
     }
 
     @Test
-    fun `too many failures are summarised within one telegram message`() {
+    fun `too many failures are summarized within one telegram message`() {
         val failures = (1..400).map { service("service-$it", ServiceState.UNHEALTHY) }
         val report = bootReport(failures, settled = true)
 
         assertTrue(report.length <= 4000, "message must fit in one telegram message, was ${report.length}")
         assertContains(report, "more problems not shown")
+    }
+
+    @Test
+    fun `an oversized unsettled report names what is still starting`() {
+        val many = (1..400).map { service("service-$it") } + service("slow", ServiceState.STARTING)
+        val report = bootReport(many, settled = false)
+
+        assertTrue(report.length <= 4000)
+        assertContains(report, "🕓 slow")
+    }
+
+    @Test
+    fun `a project without containers is named`() {
+        assertContains(bootReport(listOf(service("bot")), settled = true, missingProjects = listOf("typo")), "typo")
+    }
+
+    @Test
+    fun `a change names the project when the service name alone is ambiguous`() {
+        val change = StateChange(service("db", ServiceState.UNHEALTHY).copy(label = "staging/db"), ServiceState.HEALTHY)
+
+        assertContains(changeReports(listOf(change)).single(), "<b>staging/db</b>")
     }
 
     @Test

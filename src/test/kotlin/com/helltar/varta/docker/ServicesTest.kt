@@ -82,7 +82,7 @@ class ServicesTest {
     }
 
     @Test
-    fun `a one-off container from compose run is recognised so it can be left out`() {
+    fun `a one-off container from compose run is recognized so it can be left out`() {
         val oneOff = summary("exited")
             .copy(labels = mapOf("com.docker.compose.oneoff" to "True"))
 
@@ -99,6 +99,43 @@ class ServicesTest {
             ).withDistinctDisplayNames()
 
         assertEquals(listOf("bot (stack-bot-1)", "bot (stack-bot-2)"), replicas.map { it.name })
+    }
+
+    @Test
+    fun `an empty health status is no healthcheck either`() {
+        assertEquals(ServiceState.UNMEASURED, summary("running").service("").state)
+    }
+
+    @Test
+    fun `only a container that was never started carries its creation time`() {
+        assertEquals(100, summary("created").copy(createdAt = 100).toService().awaitingStartSince)
+        assertEquals(null, summary("exited").copy(createdAt = 100).toService().awaitingStartSince)
+    }
+
+    @Test
+    fun `a status the inspect contradicts is not repeated`() {
+        fun status(lifecycle: String, health: String?) =
+            summary("running")
+                .copy(status = "Up 2 hours (healthy)")
+                .toService(ContainerDetails(ContainerRuntimeState(lifecycle, health?.let(::ContainerHealth))))
+                .status
+
+        assertEquals("Exited", status("exited", null))
+        assertEquals("Running (unhealthy)", status("running", "unhealthy"))
+        assertEquals("Up 2 hours (healthy)", status("running", "healthy"))
+    }
+
+    @Test
+    fun `a service name shared by two projects is labeled with its project`() {
+        val services =
+            listOf(
+                Service("production", "db", ServiceState.HEALTHY, "Up", "production-db-1"),
+                Service("staging", "db", ServiceState.HEALTHY, "Up", "staging-db-1"),
+                Service("staging", "web", ServiceState.HEALTHY, "Up", "staging-web-1")
+            ).withDistinctDisplayNames()
+
+        assertEquals(listOf("production/db", "staging/db", "web"), services.map { it.label })
+        assertEquals(listOf("db", "db", "web"), services.map { it.name })
     }
 
     private fun summary(state: String) =

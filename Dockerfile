@@ -34,6 +34,8 @@ COPY --from=builder /javaruntime $JAVA_HOME
 COPY --from=builder /app/build/libs/*-all.jar varta.jar
 
 HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
-    CMD test $(( $(date +%s) - $(stat -c %Y /tmp/health 2>/dev/null || echo 0) )) -lt ${HEALTH_STALE_SECONDS:-600}
+    CMD file="${HEARTBEAT_FILE:-/tmp/health}"; test -f "$file" || exit 1; \
+        age=$(( $(date +%s) - $(stat -c %Y "$file") )); \
+        test "$age" -ge 0 && test "$age" -lt "${HEALTH_STALE_SECONDS:-600}"
 
 ENTRYPOINT ["java", "-Dkotlin-logging.logStartupMessage=false", "-jar", "varta.jar"]

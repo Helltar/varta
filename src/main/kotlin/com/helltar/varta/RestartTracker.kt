@@ -34,12 +34,14 @@ internal class RestartTracker(
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic
 ) {
 
-    private class Episode(var lastCount: Int) {
+    private class Episode(val id: String, var lastCount: Int) {
+        var looping = false
         var restarts = 0
         var startedAt: ComparableTimeMark? = null
         var lastSignAt: ComparableTimeMark? = null
 
         fun end() {
+            looping = false
             restarts = 0
             startedAt = null
             lastSignAt = null
@@ -55,8 +57,9 @@ internal class RestartTracker(
         return services.map { service ->
             val looping = observe(service)
 
-            // a loop that ended in a stopped container is better described as what it is now
-            if (looping == null || service.state == ServiceState.STOPPED) service
+            // a loop that ended in a stopped container is better described as what it is now, and one
+            // the daemon does not answer for may not be looping any more
+            if (looping == null || service.state == ServiceState.STOPPED || service.state == ServiceState.UNREADABLE) service
             else service.copy(state = ServiceState.CRASH_LOOPING, status = looping)
         }
     }
@@ -66,17 +69,26 @@ internal class RestartTracker(
         val count = service.restartCount
 
         // the first sighting only sets the baseline: a count that was already high says nothing
-        // about what is happening now
-        val episode = episodes[service.key] ?: run {
-            if (count != null) episodes[service.key] = Episode(count)
+        // about what is happening now. the same goes for a container recreated under the same name
+        val episode = episodes[service.key]?.takeIf { it.id == service.id } ?: run {
+            episodes.remove(service.key)
+            if (count != null) episodes[service.key] = Episode(service.id, count)
             return null
         }
 
         if (count != null) {
-            // a count that went down belongs to a recreated or manually started container, which
-            // is a new baseline and not a restart
+            // a count that went down belongs to a container someone started again by hand, which is a
+            // new baseline and not a restart, and whatever it was doing before is over
+            if (count < episode.lastCount) episode.end()
+
             val restarts = (count - episode.lastCount).coerceAtLeast(0)
             episode.lastCount = count
+
+            // the daemon could not be read for a while and the count moved meanwhile: that is a new
+            // start, unless a loop was already known to be going on
+            if (restarts > 0 && !episode.looping && episode.lastSignAt?.let { it.elapsedNow() >= patience } == true) {
+                episode.end()
+            }
 
             if (restarts > 0) {
                 if (episode.startedAt == null) episode.startedAt = timeSource.markNow()
@@ -101,7 +113,8 @@ internal class RestartTracker(
         // turn into a loop merely by being waited out
         val lasted = lastSignAt - startedAt
 
-        return "Restarted ${episode.restarts} times in ${lasted.inWholeSeconds.seconds}"
-            .takeIf { episode.restarts >= MIN_RESTARTS && lasted >= patience }
+        episode.looping = episode.restarts >= MIN_RESTARTS && lasted >= patience
+
+        return "Restarted ${episode.restarts} times in ${lasted.inWholeSeconds.seconds}".takeIf { episode.looping }
     }
 }

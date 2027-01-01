@@ -7,6 +7,10 @@ private const val LF: Byte = 10
 
 private val HEADER_END = byteArrayOf(CR, LF, CR, LF)
 
+/** An answer other than 200, kept apart from a broken one: a 404 on one container says nothing about the rest. */
+internal class DockerStatusException(val code: Int?, status: String) :
+    IllegalStateException("unexpected status line: $status")
+
 /**
  * Splits a raw HTTP/1.1 response into its status line, headers and body, and returns the decoded
  * body.
@@ -24,16 +28,24 @@ internal fun decodeHttpResponse(response: ByteArray): String {
     val status = head.substringBefore('\r')
     val code = status.split(' ').getOrNull(1)?.toIntOrNull()
 
-    require(code == 200) { "unexpected status line: $status" }
+    if (code != 200) throw DockerStatusException(code, status)
 
-    val chunked =
-        head.lineSequence().any {
-            it.substringBefore(':').trim().equals("Transfer-Encoding", ignoreCase = true) &&
-                    it.substringAfter(':').contains("chunked", ignoreCase = true)
-        }
+    if (head.header("Transfer-Encoding")?.contains("chunked", ignoreCase = true) == true) {
+        return dechunk(body).decodeToString()
+    }
 
-    return if (chunked) dechunk(body).decodeToString() else body.decodeToString()
+    // a daemon that goes away mid-answer ends the stream just like one that has finished
+    val length = head.header("Content-Length")?.toIntOrNull()
+    require(length == null || length == body.size) { "expected $length bytes of body, got ${body.size}" }
+
+    return body.decodeToString()
 }
+
+private fun String.header(name: String) =
+    lineSequence()
+        .firstOrNull { it.substringBefore(':').trim().equals(name, ignoreCase = true) }
+        ?.substringAfter(':')
+        ?.trim()
 
 private fun dechunk(body: ByteArray): ByteArray {
     val decoded = ByteArrayOutputStream(body.size)

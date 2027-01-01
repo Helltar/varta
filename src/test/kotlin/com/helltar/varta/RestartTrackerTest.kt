@@ -18,10 +18,11 @@ class RestartTrackerTest {
     private fun read(
         restartCount: Int?,
         state: ServiceState = ServiceState.RESTARTING,
-        after: Duration = Duration.ZERO
+        after: Duration = Duration.ZERO,
+        id: String = "old"
     ): Service {
         time += after
-        return tracker.apply(listOf(service(state, restartCount))).single()
+        return tracker.apply(listOf(service(state, restartCount, id = id))).single()
     }
 
     @Test
@@ -115,6 +116,13 @@ class RestartTrackerTest {
     }
 
     @Test
+    fun `a looping container the daemon does not answer for is not called looping`() {
+        loop()
+
+        assertEquals(ServiceState.UNREADABLE, read(null, ServiceState.UNREADABLE, after = 15.seconds).state)
+    }
+
+    @Test
     fun `a count that went down is a new baseline, not a restart`() {
         read(40, ServiceState.HEALTHY)
         read(0, ServiceState.HEALTHY, after = 15.seconds)
@@ -141,12 +149,45 @@ class RestartTrackerTest {
         assertEquals(listOf(ServiceState.CRASH_LOOPING, ServiceState.HEALTHY), services.map { it.state })
     }
 
+    @Test
+    fun `a looping container replaced by a working one is not looping any more`() {
+        loop()
+
+        assertEquals(ServiceState.HEALTHY, read(0, ServiceState.HEALTHY, after = 15.seconds, id = "new").state)
+        // the old container's restarts are not the new one's
+        assertEquals(ServiceState.RESTARTING, read(1, after = 15.seconds, id = "new").state)
+    }
+
+    @Test
+    fun `a looping container started again by hand begins from nothing`() {
+        loop()
+
+        assertEquals(ServiceState.HEALTHY, read(0, ServiceState.HEALTHY, after = 15.seconds).state)
+        assertEquals(ServiceState.RESTARTING, read(1, after = 15.seconds).state)
+    }
+
+    @Test
+    fun `restarts on both sides of a gap in the readings are not one loop`() {
+        read(0)
+        read(3, after = 15.seconds)
+
+        assertEquals(ServiceState.HEALTHY, read(4, ServiceState.HEALTHY, after = 10.minutes).state)
+    }
+
+    @Test
+    fun `a known loop survives a gap in the readings`() {
+        loop()
+
+        assertEquals(ServiceState.CRASH_LOOPING, read(30, ServiceState.UNMEASURED, after = 10.minutes).state)
+    }
+
     private fun loop() {
         read(0)
         read(3, after = 15.seconds)
-        read(10, after = 5.minutes)
+        read(7, after = 150.seconds)
+        read(10, after = 150.seconds)
     }
 
-    private fun service(state: ServiceState, restartCount: Int?, name: String = "vusan") =
-        Service("netcup", name, state, "Restarting (1) 5 seconds ago", restartCount = restartCount)
+    private fun service(state: ServiceState, restartCount: Int?, name: String = "vusan", id: String = "old") =
+        Service("netcup", name, state, "Restarting (1) 5 seconds ago", restartCount = restartCount, id = id)
 }

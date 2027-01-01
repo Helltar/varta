@@ -122,6 +122,67 @@ class DockerApiTest {
     }
 
     @Test
+    fun `one container that cannot be inspected does not cost the reading of the others`() {
+        withServer { socket, server ->
+            val responses =
+                listOf(
+                    200 to """{"ApiVersion":"1.44","MinAPIVersion":"1.24"}""",
+                    200 to """[
+                        {"Id":"a","Names":["/gone"],"State":"running","Status":"Up","Labels":null},
+                        {"Id":"b","Names":["/stuck"],"State":"running","Status":"Up 2 hours","Labels":{}},
+                        {"Id":"d","Names":["/garbled"],"State":"running","Status":"Up 2 hours","Labels":{}},
+                        {"Id":"c","Names":["/fine"],"State":"running","Status":"Up 2 hours","Labels":{}}
+                    ]""",
+                    404 to """{"message":"No such container: a"}""",
+                    500 to """{"message":"busy"}""",
+                    200 to """{"State":""",
+                    200 to """{"State":{"Status":"running"}}"""
+                )
+            val worker =
+                thread(name = "docker-api-response-server", isDaemon = true) {
+                    responses.forEach { (status, body) ->
+                        server.accept().use { channel ->
+                            channel.readRequest()
+                            channel.writeResponse(body, status)
+                        }
+                    }
+                }
+
+            val services = Docker(socket, emptySet(), emptySet()).services().associate { it.name to it.state }
+
+            worker.join(1_000)
+            assertEquals(mapOf(
+                    "fine" to ServiceState.UNMEASURED,
+                    "garbled" to ServiceState.UNREADABLE,
+                    "stuck" to ServiceState.UNREADABLE
+                ),
+                services
+            )
+        }
+    }
+
+    @Test
+    fun `a daemon that answers for no container is a failed reading`() {
+        withServer { socket, server ->
+            val list = (1..5).joinToString(",", "[", "]") { """{"Id":"$it","Names":["/bot-$it"],"State":"running"}""" }
+            val responses =
+                listOf(200 to """{"ApiVersion":"1.44","MinAPIVersion":"1.24"}""", 200 to list) +
+                        List(4) { 500 to """{"message":"busy"}""" }
+
+            thread(name = "docker-api-response-server", isDaemon = true) {
+                responses.forEach { (status, body) ->
+                    server.accept().use { channel ->
+                        channel.readRequest()
+                        channel.writeResponse(body, status)
+                    }
+                }
+            }
+
+            assertFailsWith<DockerStatusException> { Docker(socket, emptySet(), emptySet()).services() }
+        }
+    }
+
+    @Test
     fun `the daemon's host name is read from the Name field of docker info`() {
         val json = Json { ignoreUnknownKeys = true }
 
@@ -162,10 +223,10 @@ class DockerApiTest {
         }
     }
 
-    private fun SocketChannel.writeResponse(body: String) {
+    private fun SocketChannel.writeResponse(body: String, status: Int = 200) {
         val bodyBytes = body.toByteArray(StandardCharsets.UTF_8)
         val head =
-            "HTTP/1.1 200 OK\r\n" +
+            "HTTP/1.1 $status Whatever\r\n" +
                     "Content-Type: application/json\r\n" +
                     "Content-Length: ${bodyBytes.size}\r\n\r\n"
         val response = ByteBuffer.wrap(head.toByteArray(StandardCharsets.US_ASCII) + bodyBytes)

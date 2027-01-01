@@ -11,7 +11,7 @@ class HttpResponseTest {
         val response =
             ("HTTP/1.1 200 OK\r\n" +
                     "Content-Type: application/json\r\n" +
-                    "Content-Length: 13\r\n\r\n" +
+                    "Content-Length: 12\r\n\r\n" +
                     """[{"Id":"a"}]""").toByteArray()
 
         assertEquals("""[{"Id":"a"}]""", decodeHttpResponse(response))
@@ -34,6 +34,15 @@ class HttpResponseTest {
     @Test
     fun `rejects a non-200 status line`() {
         val response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray()
+
+        val failure = assertFailsWith<DockerStatusException> { decodeHttpResponse(response) }
+
+        assertEquals(404, failure.code)
+    }
+
+    @Test
+    fun `rejects a body cut short of its content-length`() {
+        val response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n[]".toByteArray()
 
         assertFailsWith<IllegalArgumentException> { decodeHttpResponse(response) }
     }

@@ -4,11 +4,24 @@ import io.github.cdimascio.dotenv.dotenv
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
+private val BOT_TOKEN_SHAPE = Regex("\\d+:[A-Za-z0-9_-]+")
+
+// the token becomes part of a url, and the error for a url that does not parse quotes all of it. checked
+// here, a stray space or quote is a mistake named at startup and not a credential in the log
+internal fun requireBotToken(value: String): String {
+    require(BOT_TOKEN_SHAPE.matches(value)) {
+        "environment variable BOT_TOKEN does not look like a bot token: expected digits, a colon, then letters, " +
+                "digits, \"_\" or \"-\", with no quotes or spaces"
+    }
+
+    return value
+}
+
 object Config {
 
     private val dotenv = dotenv { ignoreIfMissing = true }
 
-    val botToken = readEnv("BOT_TOKEN")
+    val botToken = requireBotToken(readEnv("BOT_TOKEN"))
     val chatId = readEnv("CHAT_ID")
 
     val dockerSocket = readEnv("DOCKER_SOCKET", "/var/run/docker.sock")

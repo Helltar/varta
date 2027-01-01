@@ -2,10 +2,15 @@ package com.helltar.varta
 
 import com.helltar.varta.docker.Service
 import com.helltar.varta.docker.ServiceState
+import com.helltar.varta.telegram.Delivery
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+import kotlin.time.TestTimeSource
 
 class WatcherTest {
 
@@ -59,13 +64,13 @@ class WatcherTest {
     fun `a crash loop is announced once and stays quiet while it goes on`() {
         val before = listOf(service("vusan"))
         val looping = listOf(service("vusan", ServiceState.CRASH_LOOPING))
-        val observed = observed(before).toMutableMap()
+        val memory = memory(observed(before))
 
-        val change = observeChanges(observed, looping).single()
+        val change = memory.observe(looping).single()
 
         assertEquals(ServiceState.HEALTHY, change.from)
         assertEquals(ServiceState.CRASH_LOOPING, change.service.state)
-        assertTrue(observeChanges(observed, looping).isEmpty())
+        assertTrue(memory.observe(looping).isEmpty())
     }
 
     @Test
@@ -83,13 +88,13 @@ class WatcherTest {
 
     @Test
     fun `a new healthy service is remembered before its next change`() {
-        val observed = mutableMapOf<String, ServiceState>()
+        val memory = memory(emptyMap())
         val healthy = service("newcomer")
 
-        assertTrue(observeChanges(observed, listOf(healthy)).isEmpty())
-        assertEquals(ServiceState.HEALTHY, observed.getValue(healthy.key))
+        assertTrue(memory.observe(listOf(healthy)).isEmpty())
+        assertEquals(ServiceState.HEALTHY, memory.remembered.getValue(healthy.key))
 
-        val changes = observeChanges(observed, listOf(healthy.copy(state = ServiceState.UNMEASURED)))
+        val changes = memory.observe(listOf(healthy.copy(state = ServiceState.UNMEASURED)))
 
         assertEquals(ServiceState.HEALTHY, changes.single().from)
         assertEquals(ServiceState.UNMEASURED, changes.single().service.state)
@@ -99,11 +104,11 @@ class WatcherTest {
     fun `containers that disappear are removed from observed state`() {
         val present = service("present")
         val removed = service("removed")
-        val observed = observed(listOf(present, removed)).toMutableMap()
+        val memory = memory(observed(listOf(present, removed)))
 
-        observeChanges(observed, listOf(present))
+        memory.observe(listOf(present))
 
-        assertEquals(mapOf(present.key to ServiceState.HEALTHY), observed)
+        assertEquals(mapOf(present.key to ServiceState.HEALTHY), memory.remembered)
     }
 
     @Test
@@ -136,7 +141,7 @@ class WatcherTest {
             ReportDeliveryQueue(
                 send = { report ->
                     attempts += report
-                    succeeds
+                    if (succeeds) Delivery.Delivered else Delivery.Failed()
                 },
                 retryDelay = 1.seconds,
                 nowMillis = { now }
@@ -171,7 +176,7 @@ class WatcherTest {
         val logged = mutableListOf<String>()
         val delivery =
             ReportDeliveryQueue(
-                send = { succeeds },
+                send = { if (succeeds) Delivery.Delivered else Delivery.Failed() },
                 retryDelay = 1.seconds,
                 nowMillis = { now },
                 logUndelivered = { logged += it }
@@ -201,12 +206,151 @@ class WatcherTest {
 
     @Test
     fun `the delivery queue stays bounded during a long outage`() {
-        val delivery = ReportDeliveryQueue(send = { false }, retryDelay = 1.seconds)
+        val logged = mutableListOf<String>()
+        val delivery = ReportDeliveryQueue(send = { Delivery.Failed() }, retryDelay = 1.seconds, logUndelivered = { logged += it })
 
-        delivery.enqueue((1..101).map { "report-$it" })
+        delivery.enqueue((1..100).map { "report-$it" })
+        delivery.flushIfDue()
+        delivery.enqueue(listOf("report-101"))
 
         assertEquals(100, delivery.pendingCount)
+
+        // the dropped one was already in the log, and is not written there again
+        assertEquals((1..101).map { "report-$it" }, logged)
     }
+
+    @Test
+    fun `a report telegram refuses for its content does not hold up the ones behind it`() {
+        val sent = mutableListOf<String>()
+        val logged = mutableListOf<String>()
+        val delivery =
+            ReportDeliveryQueue(
+                send = { report ->
+                    sent += report
+                    if (report == "poison") Delivery.Refused else Delivery.Delivered
+                },
+                retryDelay = 1.seconds,
+                logUndelivered = { logged += it }
+            )
+
+        delivery.enqueue(listOf("poison", "next"))
+        delivery.flushIfDue()
+
+        assertEquals(listOf("poison", "next"), sent)
+        assertEquals(listOf("poison"), logged)
+        assertEquals(0, delivery.pendingCount)
+    }
+
+    @Test
+    fun `a wait telegram asks for is honored over the shorter backoff`() {
+        var now = 0L
+        var attempts = 0
+        val delivery =
+            ReportDeliveryQueue(
+                send = { attempts++; Delivery.Failed(retryAfter = 120.seconds) },
+                retryDelay = 1.seconds,
+                nowMillis = { now },
+                logUndelivered = {}
+            )
+
+        delivery.enqueue(listOf("report"))
+        delivery.flushIfDue()
+        now = 119_999
+        delivery.flushIfDue()
+        assertEquals(1, attempts)
+
+        now = 120_000
+        delivery.flushIfDue()
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun `the last report before giving up does not wait behind an outage`() {
+        val sent = mutableListOf<String>()
+        val logged = mutableListOf<String>()
+        val delivery =
+            ReportDeliveryQueue(
+                send = { sent += it; if (it == "last") Delivery.Delivered else Delivery.Failed() },
+                retryDelay = 1.seconds,
+                nowMillis = { 0 },
+                logUndelivered = { logged += it }
+            )
+
+        delivery.enqueue(listOf("held back"))
+        delivery.flushIfDue()
+        delivery.sendLast("last")
+
+        assertEquals(listOf("held back", "last"), sent)
+        assertEquals(listOf("held back"), logged)
+    }
+
+    @Test
+    fun `a long backlog goes out over several polls`() {
+        var sent = 0
+        val delivery = ReportDeliveryQueue(send = { sent++; Delivery.Delivered }, retryDelay = 1.seconds)
+
+        delivery.enqueue((1..25).map { "report-$it" })
+
+        delivery.flushIfDue()
+        assertEquals(10, sent)
+        delivery.flushIfDue()
+        delivery.flushIfDue()
+        assertEquals(25, sent)
+    }
+
+    @Test
+    fun `a report delivered late says when it was written`() {
+        var now = 0L
+        val sent = mutableListOf<String>()
+        val delivery =
+            ReportDeliveryQueue(
+                send = { report ->
+                    sent += report
+                    if (now == 0L) Delivery.Failed() else Delivery.Delivered
+                },
+                retryDelay = 1.seconds,
+                nowMillis = { now },
+                clock = object : Clock {
+                    override fun now() = Instant.parse("2027-01-01T20:13:09Z")
+                },
+                logUndelivered = {}
+            )
+
+        delivery.enqueue(listOf("unhealthy"))
+        delivery.flushIfDue()
+        now = 6 * 3_600_000L
+        delivery.flushIfDue()
+
+        assertEquals("unhealthy", sent.first())
+        assertContains(sent.last(), "2027-01-01 20:13 UTC")
+        assertContains(sent.last(), "unhealthy")
+    }
+
+    @Test
+    fun `a broken service that comes back after being removed is still announced as recovered`() {
+        val broken = service("bot", ServiceState.UNHEALTHY)
+        val time = TestTimeSource()
+        val memory = StateMemory(observed(listOf(broken)), patience = 300.seconds, time)
+
+        memory.observe(emptyList())
+        time += 15.seconds
+
+        assertEquals(ServiceState.UNHEALTHY, memory.observe(listOf(service("bot"))).single().from)
+    }
+
+    @Test
+    fun `a broken service that stays away is forgotten`() {
+        val time = TestTimeSource()
+        val memory = StateMemory(observed(listOf(service("bot", ServiceState.STOPPED))), patience = 300.seconds, time)
+
+        memory.observe(emptyList())
+        time += 300.seconds
+        memory.observe(emptyList())
+
+        assertTrue(memory.remembered.isEmpty())
+    }
+
+    private fun memory(initial: Map<String, ServiceState>) = StateMemory(initial, patience = 300.seconds)
 
     private fun observed(services: List<Service>) = services.associate { it.key to it.state }
 

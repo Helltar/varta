@@ -7,6 +7,9 @@
         </encoder>
     </appender>
 
+    <!-- undelivered reports: the log is their only copy, so LOG_LEVEL does not reach them -->
+    <logger name="Undelivered" level="WARN"/>
+
     <root level="${LOG_LEVEL:-INFO}">
         <appender-ref ref="STDOUT"/>
     </root>
